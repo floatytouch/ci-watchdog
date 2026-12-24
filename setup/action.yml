@@ -1,0 +1,62 @@
+name: ci-watchdog setup
+description: Put ci-watch on PATH and enable Gradle progress heartbeats.
+inputs:
+  mode:
+    description: kill, warn or off
+    default: kill
+  stall-seconds:
+    description: Seconds without output before a stall (1 to 1800)
+    default: "1200"
+  install-gradle-init:
+    description: Install the Gradle progress init script
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_STALL: ${{ inputs.stall-seconds }}
+        INPUT_GRADLE_INIT: ${{ inputs.install-gradle-init }}
+      run: |
+        set -euo pipefail
+        case "$INPUT_MODE" in
+          kill|warn|off) ;;
+          *) echo "::error::ci-watchdog: mode must be kill, warn or off, got '$INPUT_MODE'" >&2; exit 2 ;;
+        esac
+        if ! [[ "$INPUT_STALL" =~ ^[0-9]+$ ]] || (( INPUT_STALL < 1 || INPUT_STALL > 1800 )); then
+          echo "::error::ci-watchdog: stall-seconds must be an integer from 1 to 1800, got '$INPUT_STALL'" >&2
+          exit 2
+        fi
+        case "$INPUT_GRADLE_INIT" in
+          true|false) ;;
+          *) echo "::error::ci-watchdog: install-gradle-init must be true or false, got '$INPUT_GRADLE_INIT'" >&2; exit 2 ;;
+        esac
+    - name: Export watchdog environment
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_STALL: ${{ inputs.stall-seconds }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        echo "$ACTION_PATH/../bin" >> "$GITHUB_PATH"
+        {
+          echo "CI_WATCHDOG_PROGRESS=1"
+          echo "CI_WATCHDOG_MODE=$INPUT_MODE"
+          echo "CI_WATCHDOG_STALL_SECONDS=$INPUT_STALL"
+        } >> "$GITHUB_ENV"
+    - name: Install Gradle init script
+      if: inputs.install-gradle-init == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+        mkdir -p "$init_dir"
+        temp_file="$(mktemp "$init_dir/.ci-watchdog-progress.XXXXXX")"
+        trap 'rm -f "$temp_file"' EXIT
+        cp "$ACTION_PATH/../gradle/ci-progress.init.gradle" "$temp_file"
+        mv "$temp_file" "$init_dir/ci-watchdog-progress.gradle"
