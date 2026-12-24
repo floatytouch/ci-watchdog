@@ -62,7 +62,7 @@ def marked_pids(mark: str) -> list:
     return [
         pid
         for pid, state, text in _process_table()
-        if state != "Z" and needle in text.split()
+        if not state.startswith("Z") and needle in text.split()
     ]
 
 
@@ -95,4 +95,4 @@ def wait_for_file(path: Path, seconds: float = 20.0) -> str:
 
 
 def pid_alive(pid: int) -> bool:
-    return any(found == pid and state != "Z" for found, state, _text in _process_table())
+    return any(found == pid and not state.startswith("Z") for found, state, _text in _process_table())

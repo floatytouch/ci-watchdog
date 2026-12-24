@@ -236,7 +236,8 @@ def test_unexpected_error_in_supervise_reaps_the_tree(mark, monkeypatch):
 
     monkeypatch.setattr(monitor._Run, "supervise", explode)
     settings = config.parse(["--", "bash", "-c", f"echo ${{{MARK_VAR}}} >/dev/null; sleep 120"], {})
-    monkeypatch.setenv(MARK_VAR, mark)
-    with pytest.raises(RuntimeError):
-        monitor.run(settings)
+    with monkeypatch.context() as scoped:
+        scoped.setenv(MARK_VAR, mark)
+        with pytest.raises(RuntimeError):
+            monitor.run(settings)
     assert wait_for_census(mark) == []
