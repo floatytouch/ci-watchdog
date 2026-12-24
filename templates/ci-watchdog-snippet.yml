@@ -1,0 +1,17 @@
+# Copy into a workflow. Each job needs timeout-minutes; reusable-workflow
+# caller jobs (uses:) must NOT set it.
+defaults:
+  run:
+    shell: ci-watch -- bash --noprofile --norc -eo pipefail {0}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: floatytouch/ci-watchdog/setup@v1
+        with:
+          mode: kill
+          stall-seconds: "1200"
+      - uses: actions/checkout@v4
+      - run: ./gradlew test --console=plain
