@@ -1,0 +1,116 @@
+import org.gradle.api.Action
+import org.gradle.api.Task
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.tasks.testing.TestListener
+import org.gradle.api.tasks.testing.TestResult
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.task.TaskFinishEvent
+
+import javax.inject.Inject
+import java.util.concurrent.atomic.AtomicInteger
+
+final class CiWatchdogThrottle {
+    private final long intervalNanos
+    private long lastPrintNanos
+
+    CiWatchdogThrottle(long intervalSeconds) {
+        this.intervalNanos = intervalSeconds * 1_000_000_000L
+        this.lastPrintNanos = System.nanoTime()
+    }
+
+    synchronized boolean due() {
+        long now = System.nanoTime()
+        if (now - lastPrintNanos < intervalNanos) {
+            return false
+        }
+        lastPrintNanos = now
+        return true
+    }
+}
+
+abstract class CiWatchdogTaskProgress implements BuildService<BuildServiceParameters.None>, OperationCompletionListener {
+    private final AtomicInteger finishedTasks = new AtomicInteger()
+    private final CiWatchdogThrottle throttle =
+            new CiWatchdogThrottle(CiWatchdogSettings.intervalSeconds())
+
+    @Override
+    void onFinish(FinishEvent event) {
+        if (!(event instanceof TaskFinishEvent)) {
+            return
+        }
+        int count = finishedTasks.incrementAndGet()
+        if (throttle.due()) {
+            System.out.println("[ci-watchdog] progress: ${count} tasks finished, last ${event.descriptor.taskPath}")
+        }
+    }
+}
+
+final class CiWatchdogSettings {
+    static final long DEFAULT_INTERVAL_SECONDS = 60L
+
+    static boolean enabled() {
+        return System.getenv("GITHUB_ACTIONS") == "true" && System.getenv("CI_WATCHDOG_PROGRESS") == "1"
+    }
+
+    static long intervalSeconds() {
+        String raw = System.getenv("CI_WATCHDOG_GRADLE_INTERVAL_SECONDS")
+        if (raw == null || !raw.isLong() || raw.toLong() <= 0L) {
+            return DEFAULT_INTERVAL_SECONDS
+        }
+        return raw.toLong()
+    }
+}
+
+final class CiWatchdogTestListener implements TestListener {
+    private final CiWatchdogThrottle throttle = new CiWatchdogThrottle(CiWatchdogSettings.intervalSeconds())
+    private final AtomicInteger completedTests = new AtomicInteger()
+
+    @Override
+    void beforeSuite(TestDescriptor suite) { }
+
+    @Override
+    void afterSuite(TestDescriptor suite, TestResult result) { }
+
+    @Override
+    void beforeTest(TestDescriptor test) { }
+
+    @Override
+    void afterTest(TestDescriptor test, TestResult result) {
+        int count = completedTests.incrementAndGet()
+        if (result.resultType == TestResult.ResultType.FAILURE) {
+            System.out.println("[ci-watchdog] test FAILED: ${test.className} > ${test.name}")
+        }
+        if (throttle.due()) {
+            System.out.println("[ci-watchdog] progress: ${count} tests completed, current class ${test.className}")
+        }
+    }
+}
+
+// A plain serializable action keeps the configuration cache from capturing script state.
+final class CiWatchdogAttachTestListener implements Action<Task>, Serializable {
+    @Override
+    void execute(Task task) {
+        task.addTestListener(new CiWatchdogTestListener())
+    }
+}
+
+interface CiWatchdogInjected {
+    @Inject
+    BuildEventsListenerRegistry getListenerRegistry()
+}
+
+if (CiWatchdogSettings.enabled()) {
+    gradle.rootProject { rootProject ->
+        def progress = gradle.sharedServices.registerIfAbsent("ciWatchdogTaskProgress", CiWatchdogTaskProgress) { }
+        rootProject.objects.newInstance(CiWatchdogInjected).listenerRegistry.onTaskCompletion(progress)
+    }
+    gradle.allprojects { project ->
+        project.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { testTask ->
+            testTask.doFirst(new CiWatchdogAttachTestListener())
+        }
+    }
+}
