@@ -47,7 +47,9 @@ defaults:
     shell: ci-watch -- bash --noprofile --norc -eo pipefail {0}
 ```
 
-GitHub-hosted runner: add the setup action first. It puts `ci-watch` on `PATH`,
+GitHub-hosted runner: add the setup action first. Pin it by full commit SHA, not a
+movable tag (`uses: floatytouch/ci-watchdog/setup@<40-char-sha> # v1`), because the
+action runs with your job's permissions. It puts `ci-watch` on `PATH`,
 exports the mode and stall settings, and installs the Gradle heartbeat script.
 
 ```yaml
@@ -65,7 +67,9 @@ See `templates/ci-watchdog-snippet.yml` for a complete job.
 
 The watchdog only sees output, so make long quiet tools talk:
 
-- Gradle: `--console=plain`. The setup action installs `gradle/ci-progress.init.gradle`,
+- Gradle: `--console=plain --no-daemon`. A daemon outlives the step, keeps its own
+  output channel and can look alive to the watchdog; `--no-daemon` keeps the build in
+  the process tree that gets reaped. The setup action installs `gradle/ci-progress.init.gradle`,
   which prints a progress line at most every 60 seconds (`CI_WATCHDOG_GRADLE_INTERVAL_SECONDS`
   to change) and every failed test immediately. It does nothing unless
   `GITHUB_ACTIONS=true` and `CI_WATCHDOG_PROGRESS=1`.
@@ -76,7 +80,24 @@ The watchdog only sees output, so make long quiet tools talk:
 ### Emergency rollback
 
 Set `CI_WATCHDOG_MODE=off` in the workflow `env:` or as a repository variable
-mapped to it. No code change is needed.
+mapped to it. No code change is needed. This disables Layer B only: the Layer A host
+daemon keeps watching the runner's job log and will still kill a step that stays silent
+longer than its own `--stall` (default 1500s). To stop Layer A as well, stop the daemon
+or run it with `--mode warn`.
+
+A stall limit above 1800 seconds is refused unless `--allow-extended` is passed; use it
+only for steps that are known to be silent for longer, and keep Layer A's `--stall`
+above the same value or it will kill the step first.
+
+### macOS
+
+Process discovery uses `ps -E -ax`, which appends each process's environment so
+children that called `setsid` are found by their `CI_WATCHDOG_TOKEN`. macOS only
+reveals the environment of processes owned by the same user (and hides it when
+SIP restricts the target), so an escapee running as another user or under a
+SIP-protected binary is not found; process-group members are always reaped. If `ps`
+itself fails or takes over 5 seconds, `ci-watch` falls back to the process group.
+The Layer A host daemon reads `/proc` and is Linux-only.
 
 ## Layer A: host backstop for self-hosted runners
 
@@ -94,7 +115,10 @@ cleanup. Run it under any supervisor (systemd, supervisord, a sidecar container)
 
 Set `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` to `host/job-completed-watchdog.sh` (or source it
 and call `report_runner_stalls <runner-root>`). It prints a `::error title=CI runner watchdog::`
-annotation with the dump into the job log and deletes the report. The root defaults to
+annotation (worded "killed" or "flagged" according to the daemon's `--mode`) with the dump
+into the job log, fenced in `::stop-commands::` so output from a stalled step cannot
+inject workflow commands, and deletes the report. If `<root>/_watchdog` does not exist
+it logs a warning to stderr and exits 0. The root defaults to
 `RUNNER_ROOT`, else two levels above `RUNNER_TEMP`.
 
 ## Workflow linter
@@ -103,9 +127,11 @@ annotation with the dump into the job log and deletes the report. The root defau
 python3 scripts/check-workflows.py [repo-root]
 ```
 
-Requires PyYAML. Fails (exit 1) unless every job has a positive integer
-`timeout-minutes` and every job with `run:` steps has `ci-watch` in its effective
-`defaults.run.shell`, with no step-level `shell:` bypass. Reusable-workflow caller
+Requires PyYAML. Fails (exit 1) unless every job has a positive integer (or a
+`${{ ... }}` expression) `timeout-minutes` and every job with `run:` steps has an
+effective `defaults.run.shell` (and any step `shell:`) that parses with shell quoting
+rules, starts with `ci-watch`, contains `--`, ends with `{0}` and does not use
+`--mode off`. Reusable-workflow caller
 jobs (`uses:`) are exempt from the shell rule and must not set `timeout-minutes`.
 Unreadable or malformed files, or no workflow files at all, also fail.
 
@@ -116,4 +142,4 @@ pytest -v
 ```
 
 Every test counts leftover processes before and after. The JVM test needs `javac`,
-`java` and `jcmd`.
+`java` and `jcmd`. CI runs the suite and the linter on ubuntu-latest and macos-latest.

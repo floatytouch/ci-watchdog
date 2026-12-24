@@ -1,6 +1,7 @@
 """Shared helpers: repo paths, hermetic child environments and a process census."""
 
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -12,6 +13,9 @@ CI_WATCH = REPO_ROOT / "bin" / "ci-watch"
 MARK_ENV_NAME = "CI_WATCH_TEST_MARK"
 RUN_TIMEOUT_SECONDS = 60
 CENSUS_SETTLE_SECONDS = 5.0
+SETSID_SOURCE = "import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])"
+# macOS has no setsid(1); this works the same on both platforms.
+SETSID = f"{shlex.quote(sys.executable)} -c {shlex.quote(SETSID_SOURCE)}"
 
 
 def new_mark() -> str:
@@ -29,23 +33,37 @@ def child_env(mark: str, **extra) -> dict:
     return env
 
 
+def _process_table():
+    """Yield (pid, state, environment-or-command bytes) for every process, on Linux or macOS."""
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/environ", "rb") as handle:
+                    environ = handle.read()
+                with open(f"/proc/{name}/stat", "rb") as handle:
+                    stat = handle.read()
+            except OSError:
+                continue
+            yield int(name), stat[stat.rfind(b")") + 2 : stat.rfind(b")") + 3].decode(), environ.replace(b"\0", b" ")
+        return
+    listing = subprocess.run(
+        ["ps", "-E", "-ax", "-ww", "-o", "pid=,stat=,command="], capture_output=True, check=True
+    ).stdout
+    for line in listing.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit():
+            yield int(fields[0]), fields[1].decode(), fields[2] if len(fields) > 2 else b""
+
+
 def marked_pids(mark: str) -> list:
     needle = f"{MARK_ENV_NAME}={mark}".encode()
-    found = []
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"/proc/{name}/environ", "rb") as handle:
-                if needle not in handle.read().split(b"\0"):
-                    continue
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                stat = handle.read()
-        except OSError:
-            continue
-        if stat[stat.rfind(b")") + 2 : stat.rfind(b")") + 3] != b"Z":
-            found.append(int(name))
-    return found
+    return [
+        pid
+        for pid, state, text in _process_table()
+        if state != "Z" and needle in text.split()
+    ]
 
 
 def wait_for_census(mark: str, seconds: float = CENSUS_SETTLE_SECONDS) -> list:
@@ -77,15 +95,4 @@ def wait_for_file(path: Path, seconds: float = 20.0) -> str:
 
 
 def pid_alive(pid: int) -> bool:
-    return pid in marked_pids_any(pid)
-
-
-def marked_pids_any(pid: int) -> list:
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            stat = handle.read()
-    except OSError:
-        return []
-    if stat[stat.rfind(b")") + 2 : stat.rfind(b")") + 3] == b"Z":
-        return []
-    return [pid]
+    return any(found == pid and state != "Z" for found, state, _text in _process_table())

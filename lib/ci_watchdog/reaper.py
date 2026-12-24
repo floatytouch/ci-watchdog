@@ -3,6 +3,7 @@
 import os
 import signal
 import subprocess
+import sys
 import time
 from typing import Iterable, List, Set
 
@@ -10,6 +11,8 @@ TOKEN_ENV_NAME = "CI_WATCHDOG_TOKEN"
 PROC_ROOT = "/proc"
 SIGKILL_WAIT_SECONDS = 3.0
 REAP_POLL_SECONDS = 0.05
+PS_TIMEOUT_SECONDS = 5
+PS_COMMAND = ["ps", "-E", "-ax", "-ww", "-o", "pid=,pgid=,stat=,command="]
 VANISHED = (ProcessLookupError, FileNotFoundError, PermissionError)
 
 
@@ -53,22 +56,47 @@ def _linux_matches(pgid: int, token: str) -> Set[int]:
     return found
 
 
-def _ps_matches(pgid: int, token: str) -> Set[int]:
-    result = subprocess.run(
-        ["ps", "-A", "-ww", "-o", "pid=,pgid=,stat=,command="],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+def parse_ps_output(output: str, pgid: int, token: str) -> Set[int]:
+    needle = f"{TOKEN_ENV_NAME}={token}"
     found = set()
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         fields = line.split(None, 3)
-        if len(fields) < 3 or fields[2].startswith("Z"):
+        if len(fields) < 3 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        if fields[2].startswith("Z"):
             continue
         command = fields[3] if len(fields) > 3 else ""
-        if int(fields[1]) == pgid or f"{TOKEN_ENV_NAME}={token}" in command:
+        if int(fields[1]) == pgid or needle in command.split():
             found.add(int(fields[0]))
     return found
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except VANISHED:
+        return False
+    return True
+
+
+def _ps_matches(pgid: int, token: str) -> Set[int]:
+    # -E makes BSD ps append each process's environment to its command so the token
+    # can be matched; macOS only shows it for processes owned by the same user.
+    try:
+        result = subprocess.run(
+            PS_COMMAND,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PS_TIMEOUT_SECONDS,
+            errors="replace",
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as error:
+        sys.stderr.write(
+            f"ci-watchdog: ps failed ({error!r}); falling back to process group {pgid} only\n"
+        )
+        return {pgid} if _group_exists(pgid) else set()
+    return parse_ps_output(result.stdout, pgid, token)
 
 
 def list_matching_pids(pgid: int, token: str, exclude_pids: Set[int]) -> Set[int]:

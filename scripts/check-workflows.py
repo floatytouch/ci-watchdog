@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Fail unless every workflow job is wrapped by ci-watch and has a timeout."""
 
+import os
+import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -12,6 +15,8 @@ except ImportError:
 
 WORKFLOW_GLOBS = ("*.yml", "*.yaml")
 WATCH_COMMAND = "ci-watch"
+EXPRESSION_PATTERN = re.compile(r"^\$\{\{.*\}\}$", re.DOTALL)
+SHELL_PLACEHOLDER = "{0}"
 EXIT_VIOLATIONS = 1
 EXIT_USAGE = 2
 
@@ -25,8 +30,32 @@ def default_shell(container) -> str:
     return shell if isinstance(shell, str) else ""
 
 
-def is_positive_integer(value) -> bool:
+def is_valid_timeout(value) -> bool:
+    if isinstance(value, str):
+        return EXPRESSION_PATTERN.match(value.strip()) is not None
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def shell_violation(shell: str) -> str:
+    """Return why the shell string does not run steps through ci-watch, or ''."""
+    if not shell:
+        return "is empty"
+    try:
+        tokens = shlex.split(shell)
+    except ValueError as error:
+        return f"cannot be parsed ({error})"
+    if not tokens or os.path.basename(tokens[0]) != WATCH_COMMAND:
+        return f"must start with {WATCH_COMMAND}"
+    if "--" not in tokens[1:]:
+        return "must pass '--' before the wrapped shell"
+    if tokens[-1] != SHELL_PLACEHOLDER:
+        return f"must end with {SHELL_PLACEHOLDER}"
+    for index, token in enumerate(tokens[1:], start=1):
+        if token == "--":
+            break
+        if token == "--mode=off" or (token == "--mode" and tokens[index + 1 : index + 2] == ["off"]):
+            return "must not disable the watchdog with --mode off"
+    return ""
 
 
 def check_reusable_caller(where: str, job: dict) -> list:
@@ -41,8 +70,11 @@ def check_step_shells(where: str, steps: list) -> list:
         if not isinstance(step, dict) or "run" not in step:
             continue
         shell = step.get("shell")
-        if isinstance(shell, str) and WATCH_COMMAND not in shell:
-            problems.append(f"{where}: step {index + 1} sets shell '{shell}' without {WATCH_COMMAND}")
+        if not isinstance(shell, str):
+            continue
+        reason = shell_violation(shell)
+        if reason:
+            problems.append(f"{where}: step {index + 1} shell '{shell}' {reason}")
     return problems
 
 
@@ -53,15 +85,20 @@ def check_job(where: str, job, workflow_shell: str) -> list:
     if "uses" in job and steps is None:
         return check_reusable_caller(where, job)
     problems = []
-    if not is_positive_integer(job.get("timeout-minutes")):
-        problems.append(f"{where}: missing explicit positive integer timeout-minutes")
+    if not is_valid_timeout(job.get("timeout-minutes")):
+        problems.append(
+            f"{where}: missing explicit positive integer or ${{{{ expression }}}} timeout-minutes"
+        )
     if not isinstance(steps, list):
         return problems + [f"{where}: steps must be a list"]
     if not any(isinstance(step, dict) and "run" in step for step in steps):
         return problems
     effective_shell = default_shell(job) or workflow_shell
-    if WATCH_COMMAND not in effective_shell:
-        problems.append(f"{where}: defaults.run.shell must invoke {WATCH_COMMAND} (job or workflow level)")
+    reason = shell_violation(effective_shell)
+    if reason:
+        problems.append(
+            f"{where}: defaults.run.shell must invoke {WATCH_COMMAND} (job or workflow level): {reason}"
+        )
     return problems + check_step_shells(where, steps)
 
 

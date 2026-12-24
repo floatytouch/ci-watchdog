@@ -7,7 +7,7 @@ import time
 import pytest
 
 from scenarios import STALL_ARGS, assert_stall_tripped, run_stall_scenario
-from support import CI_WATCH, child_env, pid_alive, run_watch, wait_for_file
+from support import CI_WATCH, SETSID, MARK_ENV_NAME as MARK_VAR, child_env, pid_alive, run_watch, wait_for_census, wait_for_file
 
 
 def test_stall_trips_and_writes_diagnostics(mark, tmp_path):
@@ -34,7 +34,7 @@ def test_queue_heartbeat_on_stderr_resets_timer(mark):
 
 def test_escaped_setsid_grandchild_is_reaped(mark, tmp_path):
     pid_file = tmp_path / "grandchild.pid"
-    script = f"setsid bash -c 'echo $$ > {pid_file}; exec sleep 120' & sleep 120"
+    script = f"{SETSID} bash -c 'echo $$ > {pid_file}; exec sleep 120' & sleep 120"
     result = run_watch(mark, [*STALL_ARGS, "--", "bash", "-c", script], RUNNER_TEMP=str(tmp_path))
     grandchild = int(wait_for_file(pid_file))
     assert result.returncode == 124
@@ -51,7 +51,7 @@ def test_exit_code_is_preserved(mark, code):
 
 def test_normal_exit_leaves_detached_service_running(mark, tmp_path):
     pid_file = tmp_path / "service.pid"
-    script = f"setsid bash -c 'echo $$ > {pid_file}; exec sleep 120' >/dev/null 2>&1 & echo done"
+    script = f"{SETSID} bash -c 'echo $$ > {pid_file}; exec sleep 120' >/dev/null 2>&1 & echo done"
     result = run_watch(mark, ["--", "bash", "-c", script])
     service = int(wait_for_file(pid_file))
     try:
@@ -109,7 +109,7 @@ def _stop(wrapper, signums):
 
 def test_signal_to_wrapper_reaps_child_and_exits_143(mark, tmp_path):
     pid_file = tmp_path / "child.pid"
-    script = f"setsid bash -c 'echo $$ > {pid_file}; exec sleep 120' & sleep 120"
+    script = f"{SETSID} bash -c 'echo $$ > {pid_file}; exec sleep 120' & sleep 120"
     wrapper = _start_wrapper(mark, ["bash", "-c", script])
     child = int(wait_for_file(pid_file))
     _stop(wrapper, [signal.SIGTERM])
@@ -183,3 +183,60 @@ def test_reap_tree_kills_term_ignoring_process(mark):
     assert time.monotonic() - started >= 0.5
     child.wait(timeout=10)
     child.stdout.close()
+
+
+FLOOD_LAUNCHER = """
+import os, sys
+os.set_blocking(1, False)
+os.execv(sys.executable, [sys.executable, sys.argv[1], "--poll", "0.2", "--grace", "1", "--",
+                          "bash", "-c", "head -c 3000000 /dev/zero | tr '\\\\0' x; echo finished >&2"])
+"""
+
+
+def test_full_nonblocking_stdout_does_not_break_the_run(mark):
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", FLOOD_LAUNCHER, str(CI_WATCH)],
+        env=child_env(mark),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    returncode = wrapper.wait(timeout=30)
+    stderr = wrapper.stderr.read()
+    wrapper.stdout.close()
+    wrapper.stderr.close()
+    assert returncode == 0, stderr
+    assert "Traceback" not in stderr
+    assert "finished" in stderr
+
+
+def test_sink_swallows_any_oserror():
+    from ci_watchdog import monitor
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    os.close(read_fd)
+
+    class Stream:
+        def fileno(self):
+            return write_fd
+
+    sink = monitor._Sink(Stream())
+    sink.write(b"x")
+    sink.write(b"y")
+    os.close(write_fd)
+    sink.write(b"z")
+
+
+def test_unexpected_error_in_supervise_reaps_the_tree(mark, monkeypatch):
+    from ci_watchdog import config, monitor
+
+    def explode(self):
+        raise RuntimeError("supervision bug")
+
+    monkeypatch.setattr(monitor._Run, "supervise", explode)
+    settings = config.parse(["--", "bash", "-c", f"echo ${{{MARK_VAR}}} >/dev/null; sleep 120"], {})
+    monkeypatch.setenv(MARK_VAR, mark)
+    with pytest.raises(RuntimeError):
+        monitor.run(settings)
+    assert wait_for_census(mark) == []

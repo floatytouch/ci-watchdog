@@ -9,10 +9,30 @@ from typing import Iterable, List, Optional
 
 JVM_DUMP_TIMEOUT_SECONDS = 15
 PS_TIMEOUT_SECONDS = 15
+DIAGNOSTIC_DEADLINE_SECONDS = 20
+MIN_COMMAND_SECONDS = 0.2
 PS_COLUMNS = "pid,ppid,pgid,stat,etime,pcpu,args"
+TOKEN_BYTES = 16
 
 
-def _run_text(command: List[str], timeout: float) -> Optional[str]:
+class Deadline:
+    """One shared time budget so many slow diagnostic commands cannot delay a kill."""
+
+    def __init__(self, seconds: float) -> None:
+        self._end = time.monotonic() + seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self._end - time.monotonic())
+
+    def expired(self) -> bool:
+        return self.remaining() < MIN_COMMAND_SECONDS
+
+
+def _run_text(command: List[str], timeout: float, deadline: Optional[Deadline] = None) -> Optional[str]:
+    if deadline is not None:
+        if deadline.expired():
+            return None
+        timeout = min(timeout, deadline.remaining())
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=timeout, errors="replace"
@@ -24,23 +44,35 @@ def _run_text(command: List[str], timeout: float) -> Optional[str]:
     return result.stdout
 
 
-def process_tree_text(pids: Iterable[int]) -> str:
+def escape_annotation(text: str) -> str:
+    """Make text safe inside a single workflow-command line."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def fence_workflow_commands(text: str) -> str:
+    """Stop the runner from interpreting '::' commands inside raw dumps."""
+    token = os.urandom(TOKEN_BYTES).hex()
+    body = text if text.endswith("\n") else text + "\n"
+    return f"::stop-commands::{token}\n{body}::{token}::\n"
+
+
+def process_tree_text(pids: Iterable[int], deadline: Optional[Deadline] = None) -> str:
     pid_list = sorted(set(pids))
     if not pid_list:
         return "(no live processes)\n"
     joined = ",".join(str(pid) for pid in pid_list)
-    output = _run_text(["ps", "-o", PS_COLUMNS, "-p", joined], PS_TIMEOUT_SECONDS)
+    output = _run_text(["ps", "-o", PS_COLUMNS, "-p", joined], PS_TIMEOUT_SECONDS, deadline)
     if output is None:
         return f"(ps failed for pids {joined})\n"
     return output
 
 
-def jvm_pids(pids: Iterable[int]) -> List[int]:
+def jvm_pids(pids: Iterable[int], deadline: Optional[Deadline] = None) -> List[int]:
     pid_list = sorted(set(pids))
     if not pid_list:
         return []
     joined = ",".join(str(pid) for pid in pid_list)
-    output = _run_text(["ps", "-o", "pid=,comm=,args=", "-p", joined], PS_TIMEOUT_SECONDS)
+    output = _run_text(["ps", "-o", "pid=,comm=,args=", "-p", joined], PS_TIMEOUT_SECONDS, deadline)
     if output is None:
         return []
     found = []
@@ -56,9 +88,9 @@ def jvm_pids(pids: Iterable[int]) -> List[int]:
     return found
 
 
-def jvm_thread_dump(pid: int) -> str:
+def jvm_thread_dump(pid: int, deadline: Optional[Deadline] = None) -> str:
     for tool in (["jcmd", str(pid), "Thread.print", "-l"], ["jstack", str(pid)]):
-        output = _run_text(tool, JVM_DUMP_TIMEOUT_SECONDS)
+        output = _run_text(tool, JVM_DUMP_TIMEOUT_SECONDS, deadline)
         if output:
             return output
     try:
@@ -68,17 +100,29 @@ def jvm_thread_dump(pid: int) -> str:
     return "(jcmd and jstack failed; sent SIGQUIT, the dump goes to the JVM's own stdout)\n"
 
 
-def build_report(pids: Iterable[int], command_text: str, idle_seconds: float) -> str:
+def build_report(
+    pids: Iterable[int],
+    command_text: str,
+    idle_seconds: float,
+    include_jvm: bool = True,
+    deadline_seconds: float = DIAGNOSTIC_DEADLINE_SECONDS,
+) -> str:
+    deadline = Deadline(deadline_seconds)
     pid_list = sorted(set(pids))
     parts = [
         f"ci-watchdog stall report: no output for {idle_seconds:.0f}s\n",
         f"command: {command_text}\n",
         "\n== process tree ==\n",
-        process_tree_text(pid_list),
+        process_tree_text(pid_list, deadline),
     ]
-    for pid in jvm_pids(pid_list):
+    if not include_jvm:
+        return "".join(parts)
+    for pid in jvm_pids(pid_list, deadline):
         parts.append(f"\n== JVM thread dump (pid {pid}) ==\n")
-        parts.append(jvm_thread_dump(pid))
+        if deadline.expired():
+            parts.append("(skipped: diagnostic deadline reached)\n")
+            continue
+        parts.append(jvm_thread_dump(pid, deadline))
     return "".join(parts)
 
 

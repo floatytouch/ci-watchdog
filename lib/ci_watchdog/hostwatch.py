@@ -13,12 +13,14 @@ TRACKING_ENV_NAME = "RUNNER_TRACKING_ID"
 PAGES_PATTERN = os.path.join("_diag", "pages", "*.log")
 WORKER_LOG_PATTERN = os.path.join("_diag", "Worker_*.log")
 ARGUMENT_WINDOW = 2
+STAT_START_TIME_INDEX = 19
 
 
 @dataclass(frozen=True)
 class Worker:
     pid: int
     runner_root: str
+    started: Optional[int] = None
 
 
 def _read_bytes(path: str) -> Optional[bytes]:
@@ -73,8 +75,19 @@ def find_workers(runner_roots: List[str]) -> List[Worker]:
             continue
         root = _owning_root(pid, arguments, roots)
         if root is not None:
-            workers.append(Worker(pid=pid, runner_root=root))
+            workers.append(Worker(pid=pid, runner_root=root, started=start_time(pid)))
     return workers
+
+
+def start_time(pid: int) -> Optional[int]:
+    """Process start time in clock ticks (stat field 22); identifies a pid across reuse."""
+    raw = _read_bytes(f"{PROC_ROOT}/{pid}/stat")
+    if not raw:
+        return None
+    fields = raw[raw.rfind(b")") + 2 :].split()
+    if len(fields) <= STAT_START_TIME_INDEX:
+        return None
+    return int(fields[STAT_START_TIME_INDEX])
 
 
 def _parent_map() -> Dict[int, int]:

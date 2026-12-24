@@ -16,6 +16,23 @@ READ_CHUNK_BYTES = 65536
 EXIT_COMMAND_NOT_FOUND = 127
 EXIT_COMMAND_NOT_EXECUTABLE = 126
 OFF_MODE_POLL_SECONDS = 0.2
+SIGNAL_REAP_GRACE_CAP_SECONDS = 5.0
+
+
+class SpawnFailure(Exception):
+    """The command could not be started; carries the exit code to return."""
+
+    def __init__(self, exit_code: int) -> None:
+        super().__init__(exit_code)
+        self.exit_code = exit_code
+
+
+def _popen(command, **options) -> subprocess.Popen:
+    try:
+        return subprocess.Popen(command, **options)
+    except OSError as error:
+        sys.stderr.write(f"ci-watch: cannot run {command[0]!r}: {error}\n")
+        raise SpawnFailure(_spawn_error_code(error)) from error
 
 
 def _spawn_error_code(error: OSError) -> int:
@@ -31,24 +48,28 @@ def _child_exit_code(returncode: int) -> int:
 
 
 def _announce(stream, text: str) -> None:
-    stream.write(text if text.endswith("\n") else text + "\n")
-    stream.flush()
+    try:
+        stream.write(text if text.endswith("\n") else text + "\n")
+        stream.flush()
+    except (OSError, ValueError):
+        # A closed or full console must never stop the watchdog from killing a stall.
+        pass
 
 
 class _Sink:
-    """Forwards bytes to a binary stream and stops quietly if it closes."""
+    """Forwards bytes to a binary stream and stops quietly if it breaks or fills up."""
 
     def __init__(self, stream) -> None:
-        self._stream = stream
+        self._fd = stream.fileno()
 
     def write(self, data: bytes) -> None:
-        if self._stream is None:
-            return
+        view = memoryview(data)
         try:
-            self._stream.write(data)
-            self._stream.flush()
-        except (BrokenPipeError, ValueError):
-            self._stream = None
+            while self._fd is not None and view:
+                written = os.write(self._fd, view)
+                view = view[written:]
+        except (OSError, ValueError):
+            self._fd = None
 
 
 class _Run:
@@ -59,6 +80,7 @@ class _Run:
         self.trap = trap
         self.token = str(uuid.uuid4())
         self.command_text = " ".join(config.command)
+        self._command_annotation = diagnostics.escape_annotation(self.command_text)
         self.last_progress = time.monotonic()
         self.selector = selectors.DefaultSelector()
         self.sinks: Dict[int, _Sink] = {}
@@ -67,7 +89,7 @@ class _Run:
     def spawn(self) -> None:
         env = dict(os.environ)
         env[reaper.TOKEN_ENV_NAME] = self.token
-        self.proc = subprocess.Popen(
+        self.proc = _popen(
             self.config.command,
             env=env,
             stdout=subprocess.PIPE,
@@ -126,7 +148,7 @@ class _Run:
     def _report_stall(self, idle: float) -> list:
         pids = self._live_pids()
         text = diagnostics.build_report(pids, self.command_text, idle)
-        _announce(sys.stderr, text)
+        _announce(sys.stderr, diagnostics.fence_workflow_commands(text))
         try:
             path = diagnostics.write_report(text, self.config.diag_dir)
         except OSError as error:
@@ -139,19 +161,19 @@ class _Run:
     def _on_stall(self, idle: float) -> Optional[int]:
         label = "no output for {:.0f}s".format(idle)
         if self.config.mode == "warn":
-            _announce(sys.stdout, f"::warning title=CI watchdog::{label} (warn mode): {self.command_text}")
+            _announce(sys.stdout, f"::warning title=CI watchdog::{label} (warn mode): {self._command_annotation}")
             self._report_stall(idle)
             self.last_progress = time.monotonic()
             return None
-        _announce(sys.stdout, f"::error title=CI watchdog::{label}: {self.command_text}")
+        _announce(sys.stdout, f"::error title=CI watchdog::{label}: {self._command_annotation}")
         self._report_stall(idle)
         self._terminate()
         return EXIT_STALL
 
-    def _terminate(self) -> None:
-        survivors = reaper.reap_tree(
-            self.proc.pid, self.token, self.config.grace_seconds, {os.getpid()}
-        )
+    def _terminate(self, grace_seconds: Optional[float] = None) -> None:
+        if grace_seconds is None:
+            grace_seconds = self.config.grace_seconds
+        survivors = reaper.reap_tree(self.proc.pid, self.token, grace_seconds, {os.getpid()})
         self.proc.wait()
         self.drain_readable()
         if survivors:
@@ -162,7 +184,7 @@ class _Run:
             os.kill(self.proc.pid, signum)
         except ProcessLookupError:
             pass
-        self._terminate()
+        self._terminate(min(self.config.grace_seconds, SIGNAL_REAP_GRACE_CAP_SECONDS))
         return exit_code_for(signum)
 
     def supervise(self) -> int:
@@ -180,6 +202,18 @@ class _Run:
                 if code is not None:
                     return code
 
+    def cleanup_after_abnormal_exit(self) -> None:
+        """Last resort when supervision raised: leave neither child nor escapees behind."""
+        if self.proc is None:
+            return
+        try:
+            reaper.reap_tree(
+                self.proc.pid, self.token, SIGNAL_REAP_GRACE_CAP_SECONDS, {os.getpid()}
+            )
+            self.proc.wait()
+        except Exception as error:  # noqa: BLE001 - cleanup must not mask the original error
+            sys.stderr.write(f"ci-watch: cleanup after abnormal exit failed: {error}\n")
+
     def close(self) -> None:
         self.selector.close()
         for pipe in (self.proc.stdout, self.proc.stderr) if self.proc else ():
@@ -187,7 +221,7 @@ class _Run:
 
 
 def _run_off_mode(config: Config, trap: SignalTrap) -> int:
-    proc = subprocess.Popen(config.command)
+    proc = _popen(config.command)
     forwarded = False
     while True:
         try:
@@ -201,10 +235,15 @@ def _run_off_mode(config: Config, trap: SignalTrap) -> int:
 
 def _run_supervised(config: Config, trap: SignalTrap) -> int:
     run = _Run(config, trap)
+    completed = False
     try:
         run.spawn()
-        return run.supervise()
+        code = run.supervise()
+        completed = True
+        return code
     finally:
+        if not completed:
+            run.cleanup_after_abnormal_exit()
         run.close()
 
 
@@ -216,6 +255,5 @@ def run(config: Config) -> int:
             if config.mode == "off":
                 return _run_off_mode(config, trap)
             return _run_supervised(config, trap)
-        except OSError as error:
-            sys.stderr.write(f"ci-watch: cannot run {config.command[0]!r}: {error}\n")
-            return _spawn_error_code(error)
+        except SpawnFailure as failure:
+            return failure.exit_code

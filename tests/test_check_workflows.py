@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import textwrap
@@ -120,7 +121,7 @@ def test_step_shell_bypass_is_rejected(mark, tmp_path):
     body = COMPLIANT.replace("      - run: echo hi", "      - run: echo hi\n        shell: bash")
     result = check(mark, tmp_path, {"ci.yml": body})
     assert result.returncode == 1
-    assert "without ci-watch" in result.stderr
+    assert "must start with ci-watch" in result.stderr
 
 
 @pytest.mark.parametrize("timeout_line", ["", "timeout-minutes: 0", "timeout-minutes: abc", "timeout-minutes: true", "timeout-minutes: 1.5"])
@@ -161,3 +162,60 @@ def test_no_workflows_fails_closed(mark, tmp_path):
     )
     assert result.returncode == 2
     assert "no workflow files" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        "bash -c 'echo ci-watch'",
+        "ci-watch --mode off -- bash -e {0}",
+        "ci-watch --mode=off -- bash -e {0}",
+        "ci-watch bash -e {0}",
+        "ci-watch -- bash -e",
+        "ci-watch -- bash -e {0} ; true",
+        "echo ci-watch -- bash {0}",
+        "ci-watch -- bash -c 'unterminated {0}",
+        "",
+    ],
+)
+def test_shell_bypasses_are_rejected(mark, tmp_path, shell):
+    body = COMPLIANT.replace("shell: ci-watch -- bash -e {0}", "shell: " + json.dumps(shell))
+    result = check(mark, tmp_path, {"ci.yml": body})
+    assert result.returncode == 1, result.stdout
+    assert "defaults.run.shell must invoke ci-watch" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        "ci-watch -- bash --noprofile --norc -eo pipefail {0}",
+        "ci-watch --stall 1200 -- bash --noprofile --norc -eo pipefail {0}",
+        "/usr/local/bin/ci-watch --mode warn -- bash -e {0}",
+    ],
+)
+def test_legitimate_shells_pass(mark, tmp_path, shell):
+    body = COMPLIANT.replace("shell: ci-watch -- bash -e {0}", "shell: " + json.dumps(shell))
+    assert check(mark, tmp_path, {"ci.yml": body}).returncode == 0
+
+
+def test_step_mode_off_is_rejected(mark, tmp_path):
+    body = COMPLIANT.replace(
+        "      - run: echo hi",
+        "      - run: echo hi\n        shell: ci-watch --mode off -- bash {0}",
+    )
+    result = check(mark, tmp_path, {"ci.yml": body})
+    assert result.returncode == 1
+    assert "--mode off" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["${{ vars.CI_TIMEOUT }}", "${{ fromJSON(matrix.minutes) }}"])
+def test_timeout_expression_is_accepted(mark, tmp_path, value):
+    body = COMPLIANT.replace("timeout-minutes: 30", f"timeout-minutes: {json.dumps(value)}")
+    result = check(mark, tmp_path, {"ci.yml": body})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("value", ["'${{ broken'", "'30'", "'abc ${{ x }}'"])
+def test_timeout_non_expression_string_is_rejected(mark, tmp_path, value):
+    body = COMPLIANT.replace("timeout-minutes: 30", f"timeout-minutes: {value}")
+    assert check(mark, tmp_path, {"ci.yml": body}).returncode == 1
